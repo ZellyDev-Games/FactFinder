@@ -2,7 +2,7 @@ package main
 
 import (
 	"FactFinder/emulator"
-	// linuxmem "FactFinder/emulator/linux"
+	linuxmem "FactFinder/emulator/linux"
 	"FactFinder/emulator/nwa"
 	"FactFinder/emulator/qusb2snes"
 	"FactFinder/emulator/retroarch"
@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type ConnectionState struct {
 
 // App struct
 type App struct {
+	switchMu   sync.Mutex
 	m          sync.RWMutex
 	emulatorWG sync.WaitGroup
 
@@ -40,19 +42,18 @@ type App struct {
 
 	Ready            bool
 	factFinderFolder string
-	state            [][]string
 	osConnectionCh   chan bool
 
 	readPlan     *emulator.ReadPlan
+	planChanged  chan struct{}
 	memoryReader emulator.MemoryReader
-	values       []emulator.Value
 
 	processingEngine *processing.Engine
 
-	retroarch *retroarch.Client
-	nwa       *nwa.Client
-	qusb2snes *qusb2snes.Client
-	// linuxProcessClient *linuxmem.Client
+	retroarch          *retroarch.Client
+	nwa                *nwa.Client
+	qusb2snes          *qusb2snes.Client
+	linuxProcessClient *linuxmem.Client
 }
 
 // NewApp creates a new App application struct
@@ -61,74 +62,47 @@ func NewApp(
 	retroarchClient *retroarch.Client,
 	nwaClient *nwa.Client,
 	qusb2snesClient *qusb2snes.Client,
-	// linuxProcessClient *linuxmem.Client,
+	linuxProcessClient *linuxmem.Client,
 	processingEngine *processing.Engine,
 	osConnectionCh chan bool,
 ) *App {
 
 	return &App{
-		factFinderFolder: factFinderFolder,
-		retroarch:        retroarchClient,
-		nwa:              nwaClient,
-		qusb2snes:        qusb2snesClient,
-		// linuxProcessClient: linuxProcessClient,
-
-		// default client
-		memoryReader: retroarchClient,
+		factFinderFolder:   factFinderFolder,
+		planChanged:        make(chan struct{}),
+		retroarch:          retroarchClient,
+		nwa:                nwaClient,
+		qusb2snes:          qusb2snesClient,
+		linuxProcessClient: linuxProcessClient,
 
 		processingEngine: processingEngine,
 		osConnectionCh:   osConnectionCh,
 	}
 }
 
+// The webview selects its saved reader once its event handlers are ready.
 func (a *App) SetEmulatorClient(client string) error {
 	log.Info("switching emulator -> %s", client)
 
-	// Stop existing worker
-	a.m.Lock()
-	if a.emulatorCancel != nil {
-		a.emulatorCancel()
-	}
-	a.m.Unlock()
-
-	a.emulatorWG.Wait()
-
-	// Close old connection
-	a.m.Lock()
-	if a.memoryReader != nil {
-		_ = a.memoryReader.Close()
-	}
-
+	var reader emulator.MemoryReader
 	switch client {
 	case "retroarch":
-		a.memoryReader = a.retroarch
-
+		reader = a.retroarch
 	case "nwa":
-		a.memoryReader = a.nwa
-
+		reader = a.nwa
 	case "qusb2snes":
-		a.memoryReader = a.qusb2snes
-
-	// case "linuxmem":
-	// a.memoryReader = a.linuxProcessClient
-
+		reader = a.qusb2snes
+	case "linuxmem":
+		reader = a.linuxProcessClient
 	default:
-		a.m.Unlock()
 		return fmt.Errorf("unknown emulator client: %s", client)
 	}
 
-	a.m.Unlock()
-
-	// Start new worker
-	a.emulatorWG.Add(1)
-
-	go func() {
-		defer a.emulatorWG.Done()
-
-		if err := a.StartEmulatorClient(); err != nil {
-			log.Error("emulator worker exited: %v", err)
-		}
-	}()
+	a.switchMu.Lock()
+	defer a.switchMu.Unlock()
+	a.stopWorker()
+	a.memoryReader = reader
+	a.startWorker()
 
 	log.Info("switched emulator client to %s", client)
 
@@ -157,16 +131,33 @@ func (a *App) startup(ctx context.Context) {
 			runtime.EventsEmit(a.ctx, "opensplit:connection", s)
 		}
 	}()
+}
 
-	a.emulatorWG.Add(1)
+func (a *App) shutdown(context.Context) {
+	a.switchMu.Lock()
+	defer a.switchMu.Unlock()
+	a.stopWorker()
+}
 
-	go func() {
-		defer a.emulatorWG.Done()
+func (a *App) stopWorker() {
+	if a.emulatorCancel != nil {
+		a.emulatorCancel()
+	}
+	a.emulatorWG.Wait()
+	if a.memoryReader != nil {
+		_ = a.memoryReader.Close()
+	}
+}
 
-		if err := a.StartEmulatorClient(); err != nil {
-			log.Error("failed to start emulator client: %v", err)
-		}
-	}()
+func (a *App) startWorker() {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.emulatorCancel = cancel
+	reader := a.memoryReader
+	a.emulatorWG.Go(func() {
+		a.poll(ctx, reader, func(event string, payload any) {
+			runtime.EventsEmit(a.ctx, event, payload)
+		})
+	})
 }
 
 func (a *App) GetFactProviders() ([]repo.Provider, error) {
@@ -178,7 +169,6 @@ func (a *App) GetFactProviders() ([]repo.Provider, error) {
 	return plans, nil
 }
 
-// func (a *App) OpenFactProviderFolder() {
 func (a *App) OpenFactProviderFolder() error {
 	switch goruntime.GOOS {
 	case "windows":
@@ -203,44 +193,39 @@ func (a *App) SetReadPlan(path string) error {
 
 	log.Info("loaded read plan from %s", path)
 
-	a.readPlan, err = emulator.NewReadPlan(f)
+	rp, err := emulator.NewReadPlan(f)
 	if err != nil {
 		return err
 	}
 
-	// rp := a.readPlan
-
-	// if linux, ok := a.memoryReader.(*linuxmem.Client); ok {
-	// linux.SetReadPlan(rp)
-	// }
-
+	a.m.Lock()
+	defer a.m.Unlock()
 	luaFile := filepath.Join(path, "factbuilder.lua")
-	err = a.processingEngine.LoadFile(luaFile, a.readPlan)
-
-	if err != nil {
-		log.Error("failed to load lua file: %v", err)
+	if err := a.processingEngine.LoadFile(luaFile, rp); err != nil {
 		return err
 	}
+	a.readPlan = rp
+	// Wake the poller even if the previous plan reads very infrequently.
+	if a.planChanged != nil {
+		close(a.planChanged)
+	}
+	a.planChanged = make(chan struct{})
 
 	log.Info("loaded lua factbuilder: %s", luaFile)
 
 	return nil
 }
 
-func (a *App) sendState() {
-	runtime.EventsEmit(a.ctx, "emulator:state", a.state)
-}
-
-func (a *App) sendValues() {
-	out := make([][]string, len(a.values))
-	for i, v := range a.values {
+func displayValues(values []emulator.Value, base int) [][]string {
+	out := make([][]string, len(values))
+	for i, v := range values {
 		stringKey := v.Name
 		stringVal := ""
 		switch v.Type {
 		case emulator.U8, emulator.U16, emulator.U32, emulator.U64:
-			stringVal = strconv.FormatUint(v.Unsigned, 16)
+			stringVal = strconv.FormatUint(v.Unsigned, base)
 		case emulator.I8, emulator.I16, emulator.I32, emulator.I64:
-			stringVal = strconv.FormatUint(v.Unsigned, 16)
+			stringVal = strconv.FormatInt(v.Signed, base)
 		case emulator.F32:
 			stringVal = strconv.FormatFloat(float64(v.Float32), 'f', -1, 32)
 		case emulator.F64:
@@ -258,145 +243,152 @@ func (a *App) sendValues() {
 		}
 	}
 
-	runtime.EventsEmit(a.ctx, "emulator:values", out)
+	return out
 }
 
-func (a *App) StartEmulatorClient() error {
-	log.Info("StartEmulatorClient entered")
+func (a *App) poll(ctx context.Context, reader emulator.MemoryReader, emit func(string, any)) {
+	const displayInterval = time.Second / 30
+	var nextDisplay time.Time
+	var shownState [][]string
+	var shownValues []emulator.Value
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	a.m.Lock()
-	a.emulatorCancel = cancel
-	reader := a.memoryReader
-	a.m.Unlock()
-
-	if reader == nil {
-		return fmt.Errorf("emulator memory reader is nil")
+	clearDisplay := func() {
+		if shownValues != nil || shownState != nil {
+			emit("emulator:values", [][]string{})
+			emit("emulator:state", [][]string{})
+			shownValues, shownState = nil, nil
+		}
+		nextDisplay = time.Time{}
+	}
+	defer clearDisplay()
+	var active *emulator.ReadPlan
+	var planChanged <-chan struct{}
+	var compiled *emulator.CompiledReadPlan
+	var period time.Duration
+	var frameStart time.Time
+	_, isProcess := reader.(*linuxmem.Client)
+	base := 16
+	if isProcess {
+		base = 10
+	}
+	var last ConnectionState
+	report := func(status emulator.ConnectionStatus, message string) {
+		state := ConnectionState{ConnectionStatus: status, Message: message}
+		if state != last {
+			if status != emulator.Connected {
+				clearDisplay()
+			}
+			emit("emulator:connection", state)
+			last = state
+		}
 	}
 
-	connectionStatus := ConnectionState{
-		ConnectionStatus: emulator.Disconnected,
-		Message:          "Looking for Emulator",
-	}
-
-	log.Info("starting memory reader")
-
-	// Connect loop (cancelable)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			log.Info("emulator worker cancelled during connect")
-			return nil
-
-		default:
+			return
+		case <-timer.C:
+		case <-planChanged:
 		}
 
-		if reader.ConnectEmulator() == emulator.Connected {
-			break
+		a.m.RLock()
+		plan := a.readPlan
+		planChanged = a.planChanged
+		a.m.RUnlock()
+		if plan != active {
+			clearDisplay()
+			// Process discovery needs the plan before the first connection.
+			compiled = reader.CompileReadPlan(plan)
+			period = plan.PollInterval()
+			frameStart = time.Time{}
+			active = plan
 		}
 
-		log.Warn("retrying emulator connection")
-
-		select {
-		case <-ctx.Done():
-			return nil
-
-		case <-time.After(time.Second):
+		if plan != nil && (plan.ProcessName != "") != isProcess {
+			report(emulator.WaitingForGame, "Select a matching reader and fact provider")
+			timer.Reset(250 * time.Millisecond)
+			continue
 		}
-	}
-
-	log.Info("emulator connected")
-
-	// Wait for readplan
-	for a.readPlan == nil {
-		select {
-		case <-ctx.Done():
-			return nil
-
-		case <-time.After(250 * time.Millisecond):
-			connectionStatus.ConnectionStatus = emulator.WaitingForGame
-			connectionStatus.Message = "Select a Fact Provider"
-
-			runtime.EventsEmit(
-				a.ctx,
-				"emulator:connection",
-				connectionStatus,
-			)
+		if reader.EmulatorConnected() != emulator.Connected && reader.ConnectEmulator() != emulator.Connected {
+			report(emulator.Reconnecting, reader.StatusMessage())
+			timer.Reset(time.Second)
+			continue
 		}
-	}
-
-	interval := time.Duration(a.readPlan.ReadInterval) * time.Millisecond
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			log.Info("emulator worker stopped")
-			return nil
-
-		case <-ticker.C:
+		if plan == nil {
+			report(emulator.WaitingForGame, reader.StatusMessage()+" · Select a Fact Provider")
+			timer.Reset(250 * time.Millisecond)
+			continue
+		}
+		delay := period
+		if plan.FPS > 0 {
+			// Anchor reads to the first sample. Skip missed frames instead of
+			// accumulating scheduling delays or replaying stale ticks.
+			if frameStart.IsZero() {
+				frameStart = time.Now()
+			}
+			delay -= time.Since(frameStart) % period
+		}
+		timer.Reset(delay)
+		values, err := reader.GetValues(compiled)
+		if ctx.Err() != nil {
+			// Discard a sample that arrived while switching readers.
+			return
+		}
+		if err != nil {
 			if reader.EmulatorConnected() != emulator.Connected {
-				connectionStatus.ConnectionStatus = emulator.Reconnecting
-				connectionStatus.Message = "Reconnecting to emulator..."
-
-				runtime.EventsEmit(
-					a.ctx,
-					"emulator:connection",
-					connectionStatus,
-				)
-
-				log.Warn("emulator disconnected, attempting reconnect")
-
-				if reader.ConnectEmulator() != emulator.Connected {
-					log.Error("failed to reconnect to emulator")
-					continue
-				}
-
-				log.Info("reconnected to emulator")
-			}
-
-			compiledReadPlan := reader.CompileReadPlan(a.readPlan)
-
-			values, err := reader.GetValues(compiledReadPlan)
-			if err != nil {
+				report(emulator.Reconnecting, err.Error())
+				timer.Reset(time.Second)
+			} else {
+				message := err.Error()
 				if errors.Is(err, emulator.ErrGameNotLoaded) {
-					connectionStatus.ConnectionStatus = emulator.WaitingForGame
-					connectionStatus.Message = "Game not loaded"
-
-					runtime.EventsEmit(
-						a.ctx,
-						"emulator:connection",
-						connectionStatus,
-					)
-
-					continue
+					message = "Memory unavailable. Load a game and check the provider."
 				}
-
-				log.Error("failed to get values: %v", err)
-				continue
+				report(emulator.WaitingForGame, message)
+				if !isProcess {
+					timer.Reset(250 * time.Millisecond)
+				}
 			}
+			continue
+		}
 
-			connectionStatus.ConnectionStatus = emulator.Connected
-			connectionStatus.Message = "Emulator connected"
-
-			runtime.EventsEmit(
-				a.ctx,
-				"emulator:connection",
-				connectionStatus,
-			)
-
-			if err := a.processingEngine.ProcessValues(values); err != nil {
-				log.Error("processing engine error: %v", err)
-				continue
-			}
-
-			a.state = a.processingEngine.GetState()
-			a.values = values
-
-			a.sendState()
-			a.sendValues()
+		// A new provider may have been selected while the read was in flight.
+		a.m.Lock()
+		if a.readPlan != active {
+			a.m.Unlock()
+			continue
+		}
+		// Run every Lua tick, even when nothing visible has changed.
+		err = a.processingEngine.ProcessValues(values)
+		now := time.Now()
+		refresh := !now.Before(nextDisplay)
+		var state [][]string
+		if err == nil && refresh {
+			state = a.processingEngine.GetState()
+		}
+		a.m.Unlock()
+		if err != nil {
+			report(emulator.WaitingForGame, err.Error())
+			timer.Reset(250 * time.Millisecond)
+			continue
+		}
+		if !refresh {
+			continue
+		}
+		nextDisplay = now.Add(displayInterval)
+		if isProcess {
+			report(emulator.Connected, "Connected to "+plan.ProcessName)
+		} else {
+			report(emulator.Connected, reader.StatusMessage())
+		}
+		if !slices.EqualFunc(state, shownState, slices.Equal[[]string]) {
+			emit("emulator:state", state)
+			shownState = state
+		}
+		if !slices.Equal(values, shownValues) {
+			emit("emulator:values", displayValues(values, base))
+			shownValues = values
 		}
 	}
 }

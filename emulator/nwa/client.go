@@ -16,8 +16,7 @@ import (
 
 var log = logger.Module("emulator/nwa/client").SetLevel(logger.InfoLevel)
 
-// const maxGap = 16
-// const maxReadSize = 4096
+const timeout = time.Second
 
 type Error struct {
 	Kind   errorKind
@@ -25,168 +24,82 @@ type Error struct {
 }
 
 type Client struct {
-	// m                 sync.Mutex
-	conn              *net.TCPConn
-	emulatorConnected emulator.ConnectionStatus
-	addr              *net.TCPAddr
-	gameConnected     bool
-
-	respBuf []byte
-	byteBuf []byte
+	addr          string
+	conn          net.Conn
+	in            *bufio.Reader
+	header        [4]byte
+	status        string
+	gameConnected bool
+	plan          *emulator.CompiledReadPlan
+	commands      [][]byte
 }
 
 func NewClient(ip, port string) *Client {
-	tcpAddr, _ := net.ResolveTCPAddr("tcp", ip+":"+port)
-
-	log.Info("creating nwa client for %s", tcpAddr.String())
-
-	return &Client{
-		addr:    tcpAddr,
-		respBuf: make([]byte, 4096),
-		byteBuf: make([]byte, 0, 16),
-	}
+	return &Client{addr: net.JoinHostPort(ip, port)}
 }
 
 func (c *Client) ConnectEmulator() emulator.ConnectionStatus {
-	log.Info("attempting emulator connection to %s", c.addr.String())
-
-	defer func() {
-		if r := recover(); r != nil {
-			log.Error("panic in ConnectEmulator: %v", r)
-			c.emulatorConnected = emulator.Disconnected
-		}
-	}()
-
-	conn, err := net.DialTCP("tcp", nil, c.addr)
+	if c.conn != nil {
+		return emulator.Connected
+	}
+	conn, err := net.DialTimeout("tcp", c.addr, timeout)
 	if err != nil {
-		log.Error("tcp dial failed: %v", err)
+		c.status = "Waiting for NWA at " + c.addr
 		return emulator.Disconnected
 	}
-
-	log.Info("tcp connection established")
-
 	c.conn = conn
-
-	summary, err := c.EmuInfo()
-	if err != nil {
-		log.Error("EmuInfo failed: %v", err)
-		c.emulatorConnected = emulator.Disconnected
+	c.in = bufio.NewReader(conn)
+	reply, err := c.EmuInfo()
+	info, ok := reply.(hash)
+	if err != nil || !ok {
+		_ = c.Close()
+		c.status = "NWA handshake failed at " + c.addr
 		return emulator.Disconnected
 	}
-
-	info, ok := summary.(hash)
-	if !ok {
-		log.Error("unexpected EMULATOR_INFO type %T", summary)
-		c.emulatorConnected = emulator.Disconnected
-		return emulator.Disconnected
-	}
-
-	log.Info(
-		"connected to %s %s (NWA %s)",
-		info["name"],
-		info["version"],
-		info["nwa_version"],
-	)
-
-	log.Info("connected to emulator successfully")
-
-	c.CoreMemories()
-
-	c.emulatorConnected = emulator.Connected
+	c.status = strings.TrimSpace("NWA connected " + info["name"] + " " + info["version"])
+	log.Info("%s", c.status)
 	return emulator.Connected
 }
 
+func (c *Client) StatusMessage() string { return c.status }
+
 func (c *Client) ExecuteCommand(cmd string, argString *string) (EmulatorReply, error) {
-	var command string
-
-	_ = c.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-
-	if argString == nil {
-		command = fmt.Sprintf("%s\n", cmd)
-	} else {
-		command = fmt.Sprintf("%s %s\n", cmd, *argString)
+	if argString != nil {
+		cmd += " " + *argString
 	}
-
-	log.Debug("sending command: %q", strings.TrimSpace(command))
-
-	_, err := io.WriteString(c.conn, command)
-	if err != nil {
-		log.Error("command write failed: %v", err)
+	if c.conn == nil {
+		return nil, net.ErrClosed
+	}
+	if err := c.conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
+	return c.exchange([]byte(cmd+"\n"), nil)
+}
 
-	start := time.Now()
-	reply, err := c.getReply()
-	switch v := reply.(type) {
-	case nil:
-		log.Debug("reply=nil")
-	case hash:
-		log.Debug("reply=hash keys=%d", len(v))
-	case []byte:
-		log.Debug("reply=binary bytes=%d", len(v))
-	case Error:
-		log.Warn(
-			"reply=protocol error kind=%v reason=%s",
-			v.Kind,
-			v.Reason,
-		)
-	default:
-		log.Warn("reply=unknown type=%T", v)
-	}
-	duration := time.Since(start)
-
-	if err != nil {
-		log.Error(
-			"command %s failed after %s: %v",
-			cmd,
-			duration,
-			err,
-		)
+func (c *Client) exchange(command, dst []byte) (EmulatorReply, error) {
+	if _, err := c.conn.Write(command); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
-
-	log.Debug(
-		"command %s completed in %s reply=%T",
-		cmd,
-		duration,
-		reply,
-	)
-
-	return reply, nil
+	reply, err := c.getReply(dst)
+	if err != nil {
+		// A partial reply cannot be safely reused for another command.
+		_ = c.Close()
+	}
+	return reply, err
 }
 
 func (c *Client) Close() error {
-	log.Info("closing nwa client")
-
-	c.emulatorConnected = emulator.Disconnected
 	c.gameConnected = false
-
 	if c.conn == nil {
-		log.Debug("close skipped: no active connection")
 		return nil
 	}
-
-	err := c.conn.Close()
-	if err != nil {
-		log.Warn("tcp close failed: %v", err)
-		return err
-	}
-
-	log.Info("tcp connection closed")
-
-	return nil
+	conn := c.conn
+	c.conn, c.in = nil, nil
+	return conn.Close()
 }
 
-// func (c *Client) Reconnected() (bool, error) {
-// 	conn, err := net.DialTimeout("tcp", c.addr.String(), time.Second)
-// 	if err != nil {
-// 		return false, err
-// 	}
-// 	c.conn = conn
-// 	return true, nil
-// }
-
-// private
 type errorKind int
 
 const (
@@ -201,119 +114,64 @@ type hash map[string]string
 
 type EmulatorReply interface{}
 
-func (c *Client) getReply() (EmulatorReply, error) {
-	readStream := bufio.NewReader(c.conn)
-
-	firstByte, err := readStream.ReadByte()
+func (c *Client) getReply(dst []byte) (EmulatorReply, error) {
+	firstByte, err := c.in.ReadByte()
 	if err != nil {
-		if err == io.EOF {
-			log.Warn("emulator disconnected")
-			return nil, errors.New("connection aborted")
-		}
-
-		log.Error("failed reading reply byte: %v", err)
 		return nil, err
 	}
-
-	log.Debug("reply first byte: %d", firstByte)
-
-	// Ascii
-	// stops reading when the only result is a new line
-	if firstByte == '\n' {
-		mapResult := make(map[string]string)
+	switch firstByte {
+	case 0:
+		if _, err := io.ReadFull(c.in, c.header[:]); err != nil {
+			return nil, err
+		}
+		size := binary.BigEndian.Uint32(c.header[:])
+		if dst != nil {
+			if size != uint32(len(dst)) {
+				return nil, fmt.Errorf("expected %d bytes, got %d", len(dst), size)
+			}
+		} else {
+			if size > 16<<20 {
+				return nil, fmt.Errorf("oversized NWA response (%d bytes)", size)
+			}
+			dst = make([]byte, size)
+		}
+		if _, err := io.ReadFull(c.in, dst); err != nil {
+			return nil, err
+		}
+		return dst, nil
+	case '\n':
+		fields := make(hash)
 		for {
-			line, err := readStream.ReadBytes('\n')
+			line, err := c.in.ReadSlice('\n')
 			if err != nil {
 				return nil, err
 			}
+			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
 				break
 			}
-			if line[0] == '\n' && len(mapResult) == 0 {
-				return nil, nil
+			key, val, ok := bytes.Cut(line, []byte(":"))
+			if !ok {
+				return nil, errors.New("malformed NWA reply")
 			}
-			if line[0] == '\n' {
-				break
-			}
-			colonIndex := bytes.IndexByte(line, ':')
-			if colonIndex == -1 {
-				log.Error("malformed ascii reply line: %q", string(line))
-				return nil, errors.New("malformed line, missing ':'")
-			}
-			key := strings.TrimSpace(string(line[:colonIndex]))
-			value := strings.TrimSpace(string(line[colonIndex+1 : len(line)-1])) // remove trailing \n
-			mapResult[key] = value
+			fields[string(bytes.TrimSpace(key))] = string(bytes.TrimSpace(val))
 		}
-		log.Debug("ascii reply parsed: %#v", mapResult)
-
-		if _, ok := mapResult["error"]; ok {
-			reason, hasReason := mapResult["reason"]
-			errorStr, hasError := mapResult["error"]
-			if hasReason && hasError {
-				var mkind errorKind
-				switch errorStr {
-				case "protocol_error":
-					mkind = ProtocolError
-				case "invalid_command":
-					mkind = InvalidCommand
-				case "invalid_argument":
-					mkind = InvalidArgument
-				case "not_allowed":
-					mkind = NotAllowed
-				default:
-					mkind = InvalidError
-				}
-				return Error{
-					Kind:   mkind,
-					Reason: reason,
-				}, nil
-			} else {
-				return Error{
-					Kind:   InvalidError,
-					Reason: "Invalid reason",
-				}, nil
-			}
+		if len(fields) == 0 {
+			return nil, nil
 		}
-		return hash(mapResult), nil
+		if name, ok := fields["error"]; ok {
+			kind := map[string]errorKind{"protocol_error": ProtocolError, "invalid_command": InvalidCommand, "invalid_argument": InvalidArgument, "not_allowed": NotAllowed}[name]
+			reason := fields["reason"]
+			if reason == "" {
+				reason = name
+			}
+			return Error{Kind: kind, Reason: reason}, nil
+		}
+		return fields, nil
+	default:
+		return nil, errors.New("invalid NWA reply")
 	}
-
-	// Binary
-	if firstByte == 0 {
-		header := make([]byte, 4)
-		n, err := io.ReadFull(readStream, header)
-		if err != nil || n != 4 {
-			return nil, errors.New("failed to read header")
-		}
-		size := binary.BigEndian.Uint32(header)
-		log.Debug(
-			"binary reply incoming size=%d bytes",
-			size,
-		)
-		data := make([]byte, size)
-		_, err = io.ReadFull(readStream, data)
-		if err != nil {
-			return nil, err
-		}
-		return data, nil
-	}
-
-	return nil, errors.New("invalid reply")
 }
-
-// This would be used if I actually sent data
-// func (c *SyncClient) sendData(data []byte) {
-// 	buf := make([]byte, 5)
-// 	size := len(data)
-// 	buf[0] = 0
-// 	buf[1] = byte((size >> 24) & 0xFF)
-// 	buf[2] = byte((size >> 16) & 0xFF)
-// 	buf[3] = byte((size >> 8) & 0xFF)
-// 	buf[4] = byte(size & 0xFF)
-// 	// TODO: handle the error
-// 	c.Connection.Write(buf)
-// 	// TODO: handle the error
-// 	c.Connection.Write(data)
-// }
 
 func (c *Client) ClientID() {
 	cmd := "MY_NAME_IS"
@@ -407,7 +265,10 @@ func (c *Client) HardResetConsole() {
 }
 
 func (c *Client) EmulatorConnected() emulator.ConnectionStatus {
-	return c.emulatorConnected
+	if c.conn == nil {
+		return emulator.Disconnected
+	}
+	return emulator.Connected
 }
 
 func (c *Client) GameConnected() bool {
@@ -419,13 +280,16 @@ func (c *Client) CompileReadPlan(
 ) *emulator.CompiledReadPlan {
 	return emulator.CompileReadPlan(
 		plan,
-		emulator.ResolveAddress,
+		emulator.BankOffset,
 		nil,
 	)
 }
 
 func domainForBank(bank emulator.Bank) string {
 	switch bank {
+	case emulator.SRAM:
+		return "SRAM"
+
 	case emulator.WRAM:
 		return "WRAM"
 
@@ -453,128 +317,34 @@ func domainForBank(bank emulator.Bank) string {
 }
 
 func (c *Client) GetValues(plan *emulator.CompiledReadPlan) ([]emulator.Value, error) {
-	log.Debug("reading %d merged regions", len(plan.Regions))
-
-	vals := make([]emulator.Value, 0)
-
-	cmd := "CORE_READ"
-
-	for _, region := range plan.Regions {
-		domain := domainForBank(region.Bank)
-
-		args := fmt.Sprintf(
-			"%s;$%X;%d",
-			domain,
-			region.Start,
-			region.Size,
-		)
-
-		log.Debug(
-			"CORE_READ domain=%s bank=%s start=$%X size=%d args=%q",
-			domain,
-			region.Bank,
-			region.Start,
-			region.Size,
-			args,
-		)
-
-		log.Debug(
-			"CORE_READ bank=%s start=%X end=%X size=%d",
-			region.Bank,
-			region.Start,
-			region.Start+region.Size,
-			region.Size,
-		)
-
-		summary, err := c.ExecuteCommand(cmd, &args)
+	c.gameConnected = false
+	if c.conn == nil {
+		return nil, net.ErrClosed
+	}
+	if c.plan != plan {
+		c.commands = make([][]byte, len(plan.Regions))
+		for i, r := range plan.Regions {
+			c.commands[i] = fmt.Appendf(nil, "CORE_READ %s;$%X;%d\n", domainForBank(r.Bank), r.Start, r.Size)
+		}
+		c.plan = plan
+	}
+	if err := c.conn.SetDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	for i, r := range plan.Regions {
+		reply, err := c.exchange(c.commands[i], r.Buffer)
 		if err != nil {
-			log.Error("CORE_READ failed: %v", err)
-			return nil, err
+			return nil, fmt.Errorf("NWA %s $%X: %w", r.Bank, r.Start, err)
 		}
-
-		var data []byte
-
-		switch v := summary.(type) {
+		switch v := reply.(type) {
 		case []byte:
-			data = v
 		case Error:
-			log.Error(
-				"CORE_READ rejected: bank=%s start=$%X size=%d kind=%v reason=%s",
-				region.Bank,
-				region.Start,
-				region.Size,
-				v.Kind,
-				v.Reason,
-			)
-
-			return nil, fmt.Errorf(
-				"CORE_READ rejected: %s",
-				v.Reason,
-			)
-		case hash:
-			log.Error(
-				"CORE_READ returned hash instead of binary: %#v",
-				v,
-			)
-
-			return nil, fmt.Errorf(
-				"CORE_READ returned hash response",
-			)
+			return nil, fmt.Errorf("NWA %s $%X: %s", r.Bank, r.Start, v.Reason)
 		default:
-			log.Error(
-				"unexpected CORE_READ response type %T value=%#v",
-				summary,
-				summary,
-			)
-
-			return nil, fmt.Errorf(
-				"unexpected CORE_READ response type %T",
-				summary,
-			)
-		}
-
-		log.Debug(
-			"CORE_READ returned %d bytes for %s @ $%X",
-			len(data),
-			domain,
-			region.Start,
-		)
-
-		preview := len(data)
-		if preview > 16 {
-			preview = 16
-		}
-
-		log.Debug(
-			"CORE_READ first %d bytes: % X",
-			preview,
-			data[:preview],
-		)
-
-		if len(data) < region.Size {
-			return nil, fmt.Errorf(
-				"short read: expected %d bytes, got %d",
-				region.Size,
-				len(data),
-			)
-		}
-
-		for _, watch := range region.Watches {
-			raw := data[watch.Offset : watch.Offset+watch.Size]
-
-			val := emulator.DecodeValue(watch.Spec, raw)
-
-			if val == nil {
-				return nil, fmt.Errorf(
-					"unsupported value decode size %d",
-					watch.Size,
-				)
-			}
-
-			vals = append(vals, *val)
+			return nil, fmt.Errorf("NWA expected binary data for %s $%X", r.Bank, r.Start)
 		}
 	}
-	log.Debug("decoded %d values", len(vals))
-
-	return vals, nil
+	c.gameConnected = true
+	return plan.DecodeValues()
 }

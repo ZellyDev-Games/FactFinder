@@ -5,8 +5,10 @@ import (
 	"FactFinder/logger"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
-	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -16,8 +18,7 @@ var log = logger.Module("emulator/qusb2snes/client").SetLevel(logger.InfoLevel)
 const wramBase = 0xF50000
 const sramBase = 0xE00000
 
-// const maxGap = 16
-// const maxReadSize = 4096
+const timeout = time.Second
 
 type Command int
 
@@ -92,144 +93,80 @@ type USB2SnesResult struct {
 type USB2SnesFileType int
 
 type Client struct {
-	// m                 sync.Mutex
-	conn              *websocket.Conn
-	emulatorConnected emulator.ConnectionStatus
-	addr              *url.URL
-	gameConnected     bool
-
-	respBuf []byte
-	byteBuf []byte
+	conn          *websocket.Conn
+	addr          string
+	status        string
+	gameConnected bool
+	plan          *emulator.CompiledReadPlan
+	request       []byte
 }
 
 func NewClient(host, port string) *Client {
-	websocketURL := url.URL{
-		Scheme: "ws",
-		Host:   host + ":" + port,
-		Path:   "/",
-	}
-
-	log.Info(
-		"creating qusb2snes client for %s",
-		websocketURL.String(),
-	)
-
-	return &Client{
-		addr:    &websocketURL,
-		respBuf: make([]byte, 4096),
-		byteBuf: make([]byte, 0, 16),
-	}
+	addr := url.URL{Scheme: "ws", Host: net.JoinHostPort(host, port), Path: "/"}
+	return &Client{addr: addr.String()}
 }
 
 func (c *Client) ConnectEmulator() emulator.ConnectionStatus {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Error("panic in ConnectEmulator: %v", r)
-			c.emulatorConnected = emulator.Disconnected
-		}
-	}()
-
-	log.Info(
-		"attempting websocket connection to %s",
-		c.addr.String(),
-	)
-
-	conn, _, connErr := websocket.DefaultDialer.Dial(c.addr.String(), nil)
-	if connErr != nil {
-		log.Error("websocket dial failed: %v", connErr)
+	if c.conn != nil {
+		return emulator.Connected
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: timeout}
+	conn, _, err := dialer.Dial(c.addr, nil)
+	if err != nil {
+		c.status = "Waiting for QUsb2Snes at " + c.addr
 		return emulator.Disconnected
 	}
 	c.conn = conn
-	log.Info("connected to usb2snes websocket: %s", c.addr.String())
-
-	version, versionErr := c.AppVersion()
-	if versionErr != nil {
-		log.Debug("app version request failed: %v", versionErr)
-		c.emulatorConnected = emulator.Disconnected
+	conn.SetReadLimit(64 << 10)
+	if err := c.attachDevice(); err != nil {
+		_ = c.Close()
+		c.status = "QUsb2Snes: " + err.Error()
 		return emulator.Disconnected
 	}
-	log.Info(
-		"usb2snes app version: %s",
-		version,
-	)
-
-	err := c.SetName("FactFinder")
-	if err != nil {
-		c.emulatorConnected = emulator.Disconnected
-		return emulator.Disconnected
-	}
-
-	devices, err := c.ListDevice()
-	if err != nil {
-		log.Error("list devices failed: %v", err)
-		c.emulatorConnected = emulator.Disconnected
-		return emulator.Disconnected
-	}
-
-	log.Info(
-		"found %d devices",
-		len(devices),
-	)
-
-	for _, d := range devices {
-		log.Debug("device: %s", d)
-	}
-
-	if len(devices) == 0 {
-		log.Warn("no QUSB2SNES devices available")
-		c.emulatorConnected = emulator.Disconnected
-		return emulator.Disconnected
-	}
-
-	log.Info(
-		"attaching to device %s",
-		devices[0],
-	)
-	attachErr := c.Attach(devices[0])
-	if attachErr != nil {
-		log.Error("attach device failed: %v", attachErr)
-		c.emulatorConnected = emulator.Disconnected
-		return emulator.Disconnected
-	}
-
-	info, err := c.Info()
-	if err == nil {
-		log.Info(
-			"attached device=%s type=%s game=%s",
-			info.Version,
-			info.DevType,
-			info.Game,
-		)
-	}
-
-	c.emulatorConnected = emulator.Connected
+	log.Info("%s", c.status)
 	return emulator.Connected
 }
 
-func (c *Client) Close() error {
-	log.Info("closing qusb2snes client")
-
-	c.emulatorConnected = emulator.Disconnected
-	c.gameConnected = false
-
-	if c.conn == nil {
-		log.Debug("close skipped: no websocket")
-		return nil
-	}
-
-	err := c.conn.Close()
-	if err != nil {
-		log.Warn("websocket close failed: %v", err)
+func (c *Client) attachDevice() error {
+	if err := c.SetName("FactFinder"); err != nil {
 		return err
 	}
-
-	log.Info("websocket closed")
-
+	devices, err := c.ListDevice()
+	if err != nil {
+		return err
+	}
+	if len(devices) == 0 {
+		return fmt.Errorf("waiting for a device")
+	}
+	if err := c.Attach(devices[0]); err != nil {
+		return err
+	}
+	info, err := c.Info()
+	if err != nil {
+		return fmt.Errorf("could not attach to %s: %w", devices[0], err)
+	}
+	c.status = "QUsb2Snes connected to " + devices[0]
+	log.Debug("attached device=%s type=%s game=%s", info.Version, info.DevType, info.Game)
 	return nil
 }
 
+func (c *Client) StatusMessage() string { return c.status }
+
+func (c *Client) Close() error {
+	c.gameConnected = false
+	if c.conn == nil {
+		return nil
+	}
+	conn := c.conn
+	c.conn = nil
+	return conn.Close()
+}
+
 func (c *Client) EmulatorConnected() emulator.ConnectionStatus {
-	return c.emulatorConnected
+	if c.conn == nil {
+		return emulator.Disconnected
+	}
+	return emulator.Connected
 }
 
 func (c *Client) GameConnected() bool {
@@ -315,7 +252,7 @@ func (c *Client) CompileReadPlan(
 ) *emulator.CompiledReadPlan {
 	return emulator.CompileReadPlan(
 		plan,
-		emulator.ResolveAddress,
+		emulator.BankOffset,
 		qusb2snesAddress,
 	)
 }
@@ -336,206 +273,102 @@ func qusb2snesAddress(
 	return addr
 }
 
-// generate addresses and sizes
-// get data
-// copy into external data
 func (c *Client) GetValues(plan *emulator.CompiledReadPlan) ([]emulator.Value, error) {
-	log.Debug(
-		"reading %d merged regions",
-		len(plan.Regions),
-	)
-
-	var args []string
-	var sizes []int
-	totalSize := 0
-
-	for index, region := range plan.Regions {
-		log.Debug(
-			"GetAddress region=%d start=$%X size=%d watches=%d",
-			index,
-			region.Start,
-			region.Size,
-			len(region.Watches),
-		)
-
-		size := region.Size
-		if size <= 0 {
-			return nil, fmt.Errorf("invalid size for region")
+	c.gameConnected = false
+	if c.conn == nil {
+		return nil, net.ErrClosed
+	}
+	if len(plan.Regions) == 0 {
+		return []emulator.Value{}, nil
+	}
+	if c.plan != plan {
+		args := make([]string, 0, 2*len(plan.Regions))
+		for _, r := range plan.Regions {
+			args = append(args, fmt.Sprintf("%X", r.Start), fmt.Sprintf("%X", r.Size))
 		}
-
-		// Protocol args: address (hex, upper) + size (hex)
-		addr := region.Start
-		args = append(args, strings.ToUpper(fmt.Sprintf("%x", addr)))
-		args = append(args, fmt.Sprintf("%x", size))
-
-		sizes = append(sizes, size)
-		totalSize += size
-	}
-
-	log.Debug("requesting SNES memory read: regions=%d totalBytes=%d",
-		len(plan.Regions),
-		totalSize,
-	)
-
-	if err := c.sendCommand(GetAddress, SNES, args...); err != nil {
-		return nil, err
-	}
-	log.Debug(
-		"expecting %d bytes total",
-		totalSize,
-	)
-
-	data := make([]byte, 0, totalSize)
-	for len(data) < totalSize {
-		_, msgData, err := c.conn.ReadMessage()
-		log.Debug(
-			"rx binary chunk=%d accumulated=%d/%d",
-			len(msgData),
-			len(data)+len(msgData),
-			totalSize,
-		)
+		request, err := encodeCommand(GetAddress, SNES, args)
 		if err != nil {
-			log.Error("protocol desync: expected %d got %d", totalSize, len(data))
 			return nil, err
 		}
-		data = append(data, msgData...)
+		c.request = request
+		c.plan = plan
 	}
-
-	if len(data) != totalSize {
-		log.Error(
-			"binary read size mismatch expected=%d got=%d",
-			totalSize,
-			len(data),
-		)
+	if err := c.send(c.request, 500*time.Millisecond); err != nil {
+		return nil, err
 	}
+	if err := c.readMemory(plan.Buffer); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("QUsb2Snes read: %w", err)
+	}
+	c.gameConnected = true
+	return plan.DecodeValues()
+}
 
-	var out []emulator.Value
-	consumed := 0
-
-	for index, mergedRegion := range plan.Regions {
-		// size of region
-		size := sizes[index]
-		// data for region
-		b := data[consumed : consumed+size]
-		consumed += size
-
-		for _, watch := range mergedRegion.Watches {
-			raw := b[watch.Offset : watch.Offset+watch.Size]
-			val := emulator.DecodeValue(watch.Spec, raw)
-			if val == nil {
-				log.Error(
-					"decode failed watch=%s type=%v size=%d raw=% X",
-					watch.Spec.Name,
-					watch.Spec.Type,
-					watch.Size,
-					raw,
-				)
-				return nil, fmt.Errorf(
-					"unsupported value decode size %d",
-					watch.Size,
-				)
-			}
-
-			out = append(out, *val)
+// GetAddress can span several binary messages. Only publish a complete reply,
+// and discard the connection if message boundaries no longer match the plan.
+func (c *Client) readMemory(dst []byte) error {
+	c.conn.SetReadLimit(int64(len(dst)))
+	defer c.conn.SetReadLimit(64 << 10)
+	for len(dst) > 0 {
+		kind, r, err := c.conn.NextReader()
+		if err != nil {
+			return err
 		}
+		if kind != websocket.BinaryMessage {
+			return fmt.Errorf("expected binary memory data")
+		}
+		n, err := io.ReadFull(r, dst)
+		if err == io.ErrUnexpectedEOF {
+			dst = dst[n:]
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var extra [1]byte
+		if n, err := r.Read(extra[:]); n != 0 || err != io.EOF {
+			return fmt.Errorf("invalid memory reply length")
+		}
+		return nil
 	}
-	log.Debug(
-		"decoded %d values",
-		len(out),
-	)
+	return nil
+}
 
-	return out, nil
+func encodeCommand(command Command, space Space, args []string) ([]byte, error) {
+	return json.Marshal(USB2SnesQuery{Opcode: command.String(), Space: space.String(), Operands: args})
 }
 
 func (c *Client) sendCommand(command Command, space Space, args ...string) error {
-	query := USB2SnesQuery{
-		Opcode:   command.String(),
-		Space:    space.String(),
-		Flags:    []string{},
-		Operands: args,
-	}
-
-	log.Debug("sending command: %s space=%s operands=%v",
-		query.Opcode,
-		query.Space,
-		query.Operands,
-	)
-	jsonData, err := json.Marshal(query)
-
+	msg, err := encodeCommand(command, space, args)
 	if err != nil {
-		log.Error(
-			"failed to marshal command %s: %v",
-			query.Opcode,
-			err,
-		)
 		return err
 	}
+	return c.send(msg, timeout)
+}
 
-	log.Debug(
-		"tx opcode=%s space=%s operands=%v",
-		query.Opcode,
-		query.Space,
-		query.Operands,
-	)
-	err = c.conn.WriteMessage(
-		websocket.TextMessage,
-		jsonData,
-	)
-
-	if err != nil {
-		log.Error(
-			"websocket write failed opcode=%s: %v",
-			query.Opcode,
-			err,
-		)
-		return err
+func (c *Client) send(msg []byte, wait time.Duration) error {
+	if c.conn == nil {
+		return net.ErrClosed
 	}
-
-	log.Debug(
-		"tx opcode=%s bytes=%d",
-		query.Opcode,
-		len(jsonData),
-	)
-
+	deadline := time.Now().Add(wait)
+	err := c.conn.SetWriteDeadline(deadline)
+	if err == nil {
+		err = c.conn.SetReadDeadline(deadline)
+	}
+	if err == nil {
+		err = c.conn.WriteMessage(websocket.TextMessage, msg)
+	}
+	if err != nil {
+		_ = c.Close()
+	}
 	return err
 }
 
 func (c *Client) getReply() (*USB2SnesResult, error) {
-	_, message, err := c.conn.ReadMessage()
-
-	if err != nil {
-		log.Warn(
-			"websocket read failed: %v",
-			err,
-		)
-		return nil, err
-	}
-	log.Debug(
-		"rx json bytes=%d",
-		len(message),
-	)
-
 	var result USB2SnesResult
-	err = json.Unmarshal(message, &result)
-	log.Debug(
-		"rx results=%d",
-		len(result.Results),
-	)
-	if len(result.Results) <= 10 {
-		log.Debug(
-			"rx payload=%v",
-			result.Results,
-		)
-	}
-	if err != nil {
-		log.Error(
-			"failed to unmarshal usb2snes reply: %v payload=%q",
-			err,
-			string(message),
-		)
+	if err := c.conn.ReadJSON(&result); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
-
-	log.Debug("usb2snes reply: %+v", result)
 	return &result, nil
 }

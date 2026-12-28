@@ -6,6 +6,10 @@ type AddressMapper func(
 	addr int,
 ) int
 
+// BankOffset is relative to a named memory domain. Only bus-based readers
+// need the SNES cartridge mapping in ResolveAddress.
+func BankOffset(_ *ReadPlan, spec ReadSpec) int { return int(spec.Address) }
+
 func ResolveAddress(plan *ReadPlan, spec ReadSpec) int {
 	switch spec.Bank {
 

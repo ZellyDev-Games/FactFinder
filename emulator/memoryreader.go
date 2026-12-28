@@ -45,6 +45,7 @@ type Value struct {
 }
 
 type Connector interface {
+	StatusMessage() string
 	ConnectEmulator() ConnectionStatus
 	EmulatorConnected() ConnectionStatus
 	GameConnected() bool

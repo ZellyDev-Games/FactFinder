@@ -1,18 +1,23 @@
 package main
 
 import (
-	// linuxmem "FactFinder/emulator/linux"
+	linuxmem "FactFinder/emulator/linux"
 	"FactFinder/emulator/nwa"
 	"FactFinder/emulator/qusb2snes"
 	"FactFinder/emulator/retroarch"
 	"FactFinder/logger"
 	"FactFinder/processing"
 	"FactFinder/repo"
+	"context"
 	"embed"
+	"os"
+	"os/exec"
+	"runtime"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 //go:embed all:frontend/dist
@@ -34,7 +39,7 @@ func main() {
 	raClient := retroarch.NewClient("localhost", "55355")
 	nwaClient := nwa.NewClient("localhost", "48879")
 	qUSB2SNESClient := qusb2snes.NewClient("localhost", "23074")
-	// linuxProcessClient := linuxmem.NewClient()
+	linuxProcessClient := linuxmem.NewClient()
 	engine, osConnCh := processing.NewEngine()
 
 	app := NewApp(
@@ -42,10 +47,47 @@ func main() {
 		raClient,
 		nwaClient,
 		qUSB2SNESClient,
-		// linuxProcessClient,
+		linuxProcessClient,
 		engine,
 		osConnCh,
 	)
+
+	var onReady func(context.Context)
+	// Steam launch option: /path/to/FactFinder --launch %command%
+	// Keep the game a descendant on Linux hosts with restricted ptrace.
+	if runtime.GOOS == "linux" && len(os.Args) > 1 && os.Args[1] == "--launch" {
+		if len(os.Args) < 3 {
+			log.Error("--launch requires a command")
+			return
+		}
+		game := exec.Command(os.Args[2], os.Args[3:]...)
+		game.Stdin, game.Stdout, game.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := game.Start(); err != nil {
+			log.Error("starting game: %v", err)
+			return
+		}
+		os.Args = os.Args[:1]
+		// Steam tracks the wrapper. Close it with the game, but let the game
+		// finish normally if the user closes FactFinder first.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := game.Wait(); err != nil {
+				log.Error("game exited: %v", err)
+			}
+		}()
+		uiClosed := make(chan struct{})
+		defer func() { close(uiClosed); <-done }()
+		onReady = func(ctx context.Context) {
+			go func() {
+				select {
+				case <-done:
+					wailsruntime.Quit(ctx)
+				case <-uiClosed:
+				}
+			}()
+		}
+	}
 
 	// Create application with options
 	err = wails.Run(&options.App{
@@ -57,6 +99,8 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
 		OnStartup:        app.startup,
+		OnDomReady:       onReady,
+		OnShutdown:       app.shutdown,
 		Bind: []interface{}{
 			app,
 		},

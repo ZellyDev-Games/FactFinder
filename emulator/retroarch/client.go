@@ -2,15 +2,13 @@ package retroarch
 
 import (
 	"FactFinder/emulator"
-	"FactFinder/logger"
+	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
-	"sync"
 	"time"
 )
-
-var log = logger.Module("emulator/retroarch/client").SetLevel(logger.InfoLevel)
 
 const wramOffset = 0x7e0000
 const iwramOffset = 0x19000
@@ -19,91 +17,62 @@ const fcramOffset = 0x20000000
 const psramOffset = 0x02000000
 const psxRAMOffset = 0x010000
 
-// const maxGap = 16
-// const maxReadSize = 4096
+// RetroArch 1.22 caps READ_CORE_MEMORY replies at 1024 data bytes.
+const maxChunk = 1024
 
 type Client struct {
-	m                 sync.Mutex
-	conn              *net.UDPConn
-	emulatorConnected emulator.ConnectionStatus
-	addr              *net.UDPAddr
-	gameConnected     bool
-
-	respBuf []byte
-	byteBuf []byte
-	cmdBuf  []byte
+	conn          net.Conn
+	addr          string
+	status        string
+	gameConnected bool
+	respBuf       [4096]byte
+	cmdBuf        []byte
 }
 
 func NewClient(host, port string) *Client {
-	addr, _ := net.ResolveUDPAddr("udp", host+":"+port)
-	return &Client{
-		addr:    addr,
-		respBuf: make([]byte, 4096),
-		byteBuf: make([]byte, 0, 16),
-		cmdBuf:  make([]byte, 0, 64),
+	// A UDP dial to ::1 succeeds even when RetroArch only listens on IPv4.
+	if host == "localhost" {
+		host = "127.0.0.1"
 	}
+	return &Client{addr: net.JoinHostPort(host, port), cmdBuf: make([]byte, 0, 64)}
 }
 
 func (c *Client) ConnectEmulator() emulator.ConnectionStatus {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Error("panic in ConnectEmulator: %v", r)
-			c.m.Lock()
-			c.emulatorConnected = emulator.Disconnected
-			c.m.Unlock()
-		}
-	}()
-
-	conn, err := net.DialUDP("udp", nil, c.addr)
+	if c.conn != nil {
+		return emulator.Connected
+	}
+	c.status = "Waiting for RetroArch at " + c.addr + " (enable Network Commands)"
+	conn, err := net.DialTimeout("udp", c.addr, time.Second)
 	if err != nil {
-		log.Error("failed to connect UDP emulator: %v", err)
+		return emulator.Disconnected
+	}
+	if err = conn.SetDeadline(time.Now().Add(time.Second)); err == nil {
+		_, err = conn.Write([]byte("VERSION"))
+	}
+	var n int
+	if err == nil {
+		n, err = conn.Read(c.respBuf[:])
+	}
+	version := bytes.TrimSpace(c.respBuf[:n])
+	if err != nil || len(version) == 0 {
+		_ = conn.Close()
 		return emulator.Disconnected
 	}
 	c.conn = conn
-
-	_, err = c.conn.Write([]byte("VERSION"))
-	if err != nil {
-		log.Debug("VERSION request failed: %v", err)
-		c.m.Lock()
-		c.emulatorConnected = emulator.Disconnected
-		c.m.Unlock()
-		return emulator.Disconnected
-	}
-
-	_ = c.conn.SetReadDeadline(time.Now().Add(time.Second * 1))
-	n, _, err := c.conn.ReadFromUDP(c.respBuf)
-	if err != nil {
-		log.Debug("VERSION handshake timeout: %v", err)
-		c.m.Lock()
-		c.emulatorConnected = emulator.Disconnected
-		c.m.Unlock()
-		return emulator.Disconnected
-	}
-
-	log.Info("retroarch handshake completed")
-
-	if n > 0 {
-		_ = c.conn.SetReadDeadline(time.Time{})
-	}
-
-	c.m.Lock()
-	c.emulatorConnected = emulator.Connected
-	c.m.Unlock()
-
-	log.Info("retroarch UDP connected: %s", c.addr.String())
+	c.status = "RetroArch " + string(version) + " connected"
 	return emulator.Connected
 }
 
+func (c *Client) StatusMessage() string { return c.status }
+
 func (c *Client) Close() error {
-	log.Info("closing retroarch connection")
-	c.m.Lock()
-	c.emulatorConnected = emulator.Disconnected
-	c.m.Unlock()
 	c.gameConnected = false
 	if c.conn == nil {
 		return nil
 	}
-	return c.conn.Close()
+	conn := c.conn
+	c.conn = nil
+	return conn.Close()
 }
 
 func (c *Client) buildReadCoreMemoryCmd(address int, size int) []byte {
@@ -116,9 +85,10 @@ func (c *Client) buildReadCoreMemoryCmd(address int, size int) []byte {
 }
 
 func (c *Client) EmulatorConnected() emulator.ConnectionStatus {
-	c.m.Lock()
-	defer c.m.Unlock()
-	return c.emulatorConnected
+	if c.conn == nil {
+		return emulator.Disconnected
+	}
+	return emulator.Connected
 }
 
 func (c *Client) GameConnected() bool {
@@ -178,63 +148,43 @@ func retroarchAddress(
 }
 
 func (c *Client) GetValues(plan *emulator.CompiledReadPlan) ([]emulator.Value, error) {
-	vals := make([]emulator.Value, 0)
-
-	log.Debug("retroarch read cycle: regions=%d", len(plan.Regions))
-
-	for _, region := range plan.Regions {
-		msg := c.buildReadCoreMemoryCmd(
-			region.Start,
-			region.Size,
-		)
-
-		c.m.Lock()
-
-		log.Debug("reading region start=0x%x size=%d", region.Start, region.Size)
-
-		_, err := c.conn.Write(msg)
-		if err != nil {
-			c.m.Unlock()
-			log.Error("UDP write failed: %v", err)
-			return nil, err
-		}
-
-		_ = c.conn.SetReadDeadline(
-			time.Now().Add(500 * time.Millisecond),
-		)
-
-		n, err := c.conn.Read(c.respBuf)
-
-		c.m.Unlock()
-
-		if err != nil {
-			log.Error("UDP read failed: %v", err)
-			return nil, err
-		}
-
-		err = decodeRetroArchReadCoreMemoryBytes(
-			c.respBuf[:n],
-			region.Buffer,
-			region.Size,
-		)
-		if err != nil {
-			log.Error("decode failed for region start=0x%x size=%d", region.Start, region.Size)
-			return nil, err
-		}
-
-		for _, watch := range region.Watches {
-			raw := region.Buffer[watch.Offset : watch.Offset+watch.Size]
-
-			val := emulator.DecodeValue(watch.Spec, raw)
-
-			if val == nil {
-				return nil, fmt.Errorf("unsupported size %d", watch.Size)
+	c.gameConnected = false
+	if c.conn == nil {
+		return nil, net.ErrClosed
+	}
+	if err := c.conn.SetDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	for _, r := range plan.Regions {
+		for offset := 0; offset < r.Size; offset += maxChunk {
+			addr := r.Start + offset
+			dst := r.Buffer[offset:min(offset+maxChunk, r.Size)]
+			if err := c.readChunk(addr, dst); err != nil {
+				if !errors.Is(err, emulator.ErrGameNotLoaded) {
+					_ = c.Close()
+				}
+				return nil, fmt.Errorf("RetroArch $%X: %w", addr, err)
 			}
-
-			vals = append(vals, *val)
 		}
 	}
+	c.gameConnected = true
+	return plan.DecodeValues()
+}
 
-	log.Debug("retroarch read cycle completed: values=%d", len(vals))
-	return vals, nil
+func (c *Client) readChunk(address int, dst []byte) error {
+	if _, err := c.conn.Write(c.buildReadCoreMemoryCmd(address, len(dst))); err != nil {
+		return err
+	}
+	for {
+		n, err := c.conn.Read(c.respBuf[:])
+		if err != nil {
+			return err
+		}
+		err = decodeRetroArchReadCoreMemoryBytes(c.respBuf[:n], dst, address)
+		// Ignore delayed datagrams under the same poll deadline.
+		if err != errOtherAddress {
+			return err
+		}
+	}
 }

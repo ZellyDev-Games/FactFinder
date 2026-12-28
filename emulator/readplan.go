@@ -4,8 +4,10 @@ import (
 	"FactFinder/logger"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -28,6 +30,8 @@ type MergedRegion struct {
 }
 
 type CompiledReadPlan struct {
+	Buffer         []byte
+	watchCount     int
 	Regions        []MergedRegion
 	PointerWatches []ReadSpec
 }
@@ -140,15 +144,41 @@ const (
 	Edge    Signal = "edge"
 )
 
+// MonoList reads one managed string reference per inline List<T> element.
+type MonoList struct {
+	Stride HexInt `yaml:"stride"`
+	Field  HexInt `yaml:"field"`
+}
+
+// MonoTree describes the classes and offsets of a tree whose leaves hold
+// List<T> references. Each matching object has an ID and a managed state string.
+type MonoTree struct {
+	ClassName HexInt `yaml:"className"`
+	Branch    string `yaml:"branch"`
+	Children  HexInt `yaml:"children"`
+	Leaf      string `yaml:"leaf"`
+	Items     HexInt `yaml:"items"`
+	Object    string `yaml:"object"`
+	Producer  HexInt `yaml:"producer"`
+	Name      HexInt `yaml:"name"`
+	ID        HexInt `yaml:"id"`
+	State     HexInt `yaml:"state"`
+}
+
 type ReadSpec struct {
-	Name         string    `yaml:"name"`
-	Address      HexInt    `yaml:"address"`
-	Offsets      []HexInt  `yaml:"offsets,omitempty"`
-	Type         ValueType `yaml:"type"`
-	Bank         Bank      `yaml:"bank,omitempty"`
-	SizeOverride int       `yaml:"size,omitempty"`
-	StringLength int       `yaml:"stringLength,omitempty"`
-	Mask         HexInt    `yaml:"mask,omitempty"`
+	MonoList     *MonoList         `yaml:"monoList,omitempty"`
+	MonoTree     *MonoTree         `yaml:"monoTree,omitempty"`
+	ObjectNames  []string          `yaml:"objectNames,omitempty"`
+	Module       string            `yaml:"module,omitempty"`
+	When         map[string]string `yaml:"when,omitempty"`
+	Name         string            `yaml:"name"`
+	Address      HexInt            `yaml:"address"`
+	Offsets      []HexInt          `yaml:"offsets,omitempty"`
+	Type         ValueType         `yaml:"type"`
+	Bank         Bank              `yaml:"bank,omitempty"`
+	SizeOverride int               `yaml:"size,omitempty"`
+	StringLength int               `yaml:"stringLength,omitempty"`
+	Mask         HexInt            `yaml:"mask,omitempty"`
 }
 
 func (r ReadSpec) Size() int {
@@ -178,13 +208,34 @@ type Signature struct {
 }
 
 type ReadPlan struct {
+	PointerSize      int        `yaml:"PointerSize,omitempty"`
 	Name             string     `yaml:"Name"`
 	ProcessName      string     `yaml:"ProcessName,omitempty"`
 	ProcessSignature Signature  `yaml:",inline"`
-	ReadInterval     int64      `yaml:"ReadInterval"`
+	ReadInterval     int64      `yaml:"ReadInterval,omitempty"`
+	FPS              float64    `yaml:"FPS,omitempty"`
 	HiROM            bool       `yaml:"HiROM"`
 	Watches          []ReadSpec `yaml:"Watches"`
 	Platform         string     `yaml:"Platform"`
+}
+
+// PollInterval returns the period between reads, keeping fractional frame
+// times to nanosecond precision. Invalid timing settings return zero.
+func (rp *ReadPlan) PollInterval() time.Duration {
+	if rp.FPS != 0 {
+		if rp.ReadInterval != 0 || !(rp.FPS > 0 && rp.FPS <= float64(time.Second)) {
+			return 0
+		}
+		ns := math.Round(float64(time.Second) / rp.FPS)
+		if ns >= float64(math.MaxInt64) {
+			return 0
+		}
+		return time.Duration(ns)
+	}
+	if rp.ReadInterval <= 0 || rp.ReadInterval > math.MaxInt64/int64(time.Millisecond) {
+		return 0
+	}
+	return time.Duration(rp.ReadInterval) * time.Millisecond
 }
 
 func NewReadPlan(reader io.Reader) (*ReadPlan, error) {
@@ -201,13 +252,61 @@ func NewReadPlan(reader io.Reader) (*ReadPlan, error) {
 		return nil, err
 	}
 
-	log.Info("loaded readplan: %s (%d watches, interval=%dms)",
-		rp.Name,
-		len(rp.Watches),
-		rp.ReadInterval,
-	)
+	if rp.FPS != 0 && rp.ReadInterval != 0 {
+		return nil, fmt.Errorf("choose either FPS or ReadInterval, not both")
+	}
+	period := rp.PollInterval()
+	if period == 0 {
+		return nil, fmt.Errorf("set a positive FPS or ReadInterval (milliseconds) within timer range")
+	}
+	log.Info("loaded readplan: %s (%d watches, interval=%s)", rp.Name, len(rp.Watches), period)
 
+	if rp.PointerSize != 0 && rp.PointerSize != 4 && rp.PointerSize != 8 {
+		return nil, fmt.Errorf("PointerSize must be 4 or 8")
+	}
+
+	seen := make(map[string]ValueType)
 	for i := range rp.Watches {
+		w := &rp.Watches[i]
+		if rp.ProcessName != "" {
+			if w.Bank == "" {
+				w.Bank = ProcessMemory
+			}
+			if w.Bank != ProcessMemory {
+				return nil, fmt.Errorf("watch %q must use bank process", w.Name)
+			}
+			if w.Name == "" || seen[w.Name] != "" {
+				return nil, fmt.Errorf("missing or duplicate process watch name %q", w.Name)
+			}
+			for name := range w.When {
+				if seen[name] != String {
+					return nil, fmt.Errorf("watch %q condition requires an earlier String watch %q", w.Name, name)
+				}
+			}
+			if w.MonoList != nil || w.MonoTree != nil || len(w.ObjectNames) > 0 {
+				if rp.PointerSize != 4 || w.Type != String || w.StringLength != 0 {
+					return nil, fmt.Errorf("watch %q requires String and PointerSize 4 for Mono collections", w.Name)
+				}
+				if l := w.MonoList; l != nil {
+					if w.MonoTree != nil || len(w.ObjectNames) > 0 || l.Stride < 4 || l.Stride > 4096 || l.Field < 0 || l.Field > l.Stride-4 {
+						return nil, fmt.Errorf("invalid monoList for %q", w.Name)
+					}
+				} else if t := w.MonoTree; t == nil || t.Branch == "" || t.Leaf == "" || t.Object == "" || len(w.ObjectNames) == 0 {
+					return nil, fmt.Errorf("incomplete monoTree for %q", w.Name)
+				}
+			}
+			seen[w.Name] = w.Type
+		}
+		if rp.ProcessName == "" {
+			switch w.Size() {
+			case 1, 2, 4, 8:
+			default:
+				return nil, fmt.Errorf("invalid size or type for watch %q (%s)", w.Name, w.Type)
+			}
+			if w.SizeOverride < 0 || w.Address < 0 || w.Bank == ProcessMemory {
+				return nil, fmt.Errorf("invalid emulator watch %q", w.Name)
+			}
+		}
 		if rp.Watches[i].Bank == "" {
 			log.Debug("defaulting bank for watch %s (platform=%s)",
 				rp.Watches[i].Name,

@@ -57,3 +57,71 @@
   border: none;
   background-color: rgba(255, 255, 255, 1);
 }
+
+.layout-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.readings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+  padding: 12px 8px;
+  text-align: left;
+}
+
+.readings-columns {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.readings table {
+  width: 100%;
+  table-layout: fixed;
+  overflow-wrap: anywhere;
+}
+
+.readings caption {
+  text-align: left;
+  font-size: 14px;
+  font-weight: bold;
+  margin-bottom: 5px;
+}
+
+.readings th,
+.readings td {
+  font: 13px monospace;
+  vertical-align: top;
+}
+
+.readings th {
+  width: min(48%, 24ch);
+  padding-right: 6px;
+  color: #b9cde2;
+}
+
+@media (max-width: 660px) {
+  .readings-columns :is(th, td) {
+    display: block;
+    width: auto;
+    padding: 0;
+  }
+
+  .readings-columns td {
+    margin-bottom: 6px;
+  }
+}
+
+.status td,
+[role="alert"] {
+  overflow-wrap: anywhere;
+}
+
+[role="alert"] {
+  color: #ffb7b7;
+  padding: 8px;
+}

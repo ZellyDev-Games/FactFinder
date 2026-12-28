@@ -1,6 +1,10 @@
 package emulator
 
-import "slices"
+import (
+	"cmp"
+	"fmt"
+	"slices"
+)
 
 const (
 	MaxGap      = 16
@@ -33,10 +37,7 @@ func CompileReadPlan(
 			addr = mapper(plan, spec, addr)
 		}
 
-		size := spec.SizeOverride
-		if size == 0 {
-			size = spec.Size()
-		}
+		size := spec.Size()
 
 		tmp = append(tmp, tempWatch{
 			Spec: spec,
@@ -46,7 +47,10 @@ func CompileReadPlan(
 	}
 
 	slices.SortFunc(tmp, func(a, b tempWatch) int {
-		return a.Addr - b.Addr
+		if a.Spec.Bank != b.Spec.Bank {
+			return cmp.Compare(a.Spec.Bank, b.Spec.Bank)
+		}
+		return cmp.Compare(a.Addr, b.Addr)
 	})
 
 	for _, w := range tmp {
@@ -64,7 +68,8 @@ func CompileReadPlan(
 		wEnd := w.Addr + w.Size
 
 		canMerge :=
-			w.Addr <= curEnd+MaxGap &&
+			cur.Bank == w.Spec.Bank &&
+				w.Addr <= curEnd+MaxGap &&
 				(wEnd-cur.Start) <= MaxReadSize
 
 		if !canMerge {
@@ -87,9 +92,35 @@ func CompileReadPlan(
 		})
 	}
 
+	// A batched reader can fill the entire buffer in one go. Other readers
+	// write directly into the corresponding region slices.
+	total := 0
+	for _, region := range out.Regions {
+		total += region.Size
+	}
+	out.Buffer = make([]byte, total)
+	out.watchCount = len(tmp)
+	buf := out.Buffer
 	for i := range out.Regions {
-		out.Regions[i].Buffer = make([]byte, out.Regions[i].Size)
+		r := &out.Regions[i]
+		r.Buffer, buf = buf[:r.Size:r.Size], buf[r.Size:]
 	}
 
 	return out
+}
+
+// DecodeValues returns an independent snapshot after all regions have been read.
+func (p *CompiledReadPlan) DecodeValues() ([]Value, error) {
+	values := make([]Value, 0, p.watchCount)
+	for _, r := range p.Regions {
+		for i := range r.Watches {
+			w := &r.Watches[i]
+			v, ok := decodeValue(w.Spec, r.Buffer[w.Offset:w.Offset+w.Size])
+			if !ok {
+				return nil, fmt.Errorf("unsupported watch %q (%s, %d bytes)", w.Spec.Name, w.Spec.Type, w.Size)
+			}
+			values = append(values, v)
+		}
+	}
+	return values, nil
 }
